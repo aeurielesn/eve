@@ -2,6 +2,7 @@ import base64
 import time
 from datetime import datetime, timedelta
 from io import BytesIO
+from unittest.mock import patch
 
 import simplejson as json
 from bson import ObjectId
@@ -1917,6 +1918,71 @@ class TestGet(TestBase):
         self.assertEqual(second, first)
         second["nested"]["value"] = 99
         self.assertEqual(first["nested"]["value"], 1)
+
+    def test_bulk_fetch_issues_one_query_per_collection(self):
+        from eve.methods.common import _Slot, _bulk_fetch
+
+        database = self.connection[MONGO_DBNAME]
+        contact_ids = [
+            database.contacts.insert_one(contact).inserted_id
+            for contact in self.random_contacts(3)
+        ]
+        data_relation = {"resource": "contacts"}
+        slots = [
+            _Slot({}, "person", data_relation, "person", contact_ids[0]),
+            _Slot({}, "person", data_relation, "person", contact_ids[1]),
+            _Slot(
+                {},
+                "invoicing_contacts",
+                data_relation,
+                "invoicing_contacts",
+                [contact_ids[1], contact_ids[2]],
+            ),
+        ]
+        with self.app.test_request_context():
+            with patch.object(
+                self.app.data, "find", wraps=self.app.data.find
+            ) as find_spy:
+                document_lookup = _bulk_fetch(slots)
+            contacts_finds = [
+                call
+                for call in find_spy.call_args_list
+                if call.args and call.args[0] == "contacts"
+            ]
+        self.assertEqual(len(contacts_finds), 1)
+        for contact_id in contact_ids:
+            self.assertIn(("contacts", "_id", contact_id), document_lookup)
+        self.assertEqual(
+            document_lookup[("contacts", "_id", contact_ids[0])]["_id"],
+            contact_ids[0],
+        )
+
+    def test_bulk_fetch_indexes_only_present_id_fields(self):
+        from eve.methods.common import _Slot, _bulk_fetch
+
+        database = self.connection[MONGO_DBNAME]
+        contact_id = database.contacts.insert_one(
+            self.random_contacts(1)[0]
+        ).inserted_id
+        slots = [
+            _Slot({}, "person", {"resource": "contacts"}, "person", contact_id),
+            _Slot(
+                {},
+                "other",
+                {"resource": "contacts", "field": "nonexistent_field"},
+                "other",
+                "no-such-value",
+            ),
+        ]
+        with self.app.test_request_context():
+            document_lookup = _bulk_fetch(slots)
+        # The fetched contact has _id but not "nonexistent_field", so it is
+        # indexed only under its _id key -- exercises the
+        # `id_field_name in fetched_document` False branch.
+        self.assertIn(("contacts", "_id", contact_id), document_lookup)
+        self.assertNotIn(
+            ("contacts", "nonexistent_field", "no-such-value"), document_lookup
+        )
 
 
 class TestGetItem(TestBase):

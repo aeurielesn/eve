@@ -12,7 +12,7 @@
 import base64
 import re
 import time
-from collections import Counter
+from collections import Counter, defaultdict, namedtuple
 from copy import copy, deepcopy
 from datetime import datetime, timezone
 from functools import cache, wraps
@@ -1181,6 +1181,55 @@ def _reconstruct(
     return _resolve_one(
         reference_value, data_relation, document_lookup, assigned_document_ids, {}
     )
+
+
+_Slot = namedtuple(
+    "_Slot",
+    ["subdocument", "last_field", "data_relation", "field_name", "reference_value"],
+)
+
+
+def _bulk_fetch(slots):
+    """
+    Fetch every referenced document with one query per target collection.
+
+    BASED ON the non-versioned branch of embedded_document()
+    -- eve/methods/common.py:901-920 -- but issuing ONE query per collection for
+    references gathered across the whole page instead of one query per document.
+    Returns a lookup keyed ``(collection, id_field_name, id_value) -> document``.
+    """
+    references_by_collection = defaultdict(list)
+    for slot in slots:
+        references = (
+            slot.reference_value
+            if isinstance(slot.reference_value, list)
+            else [slot.reference_value]
+        )
+        for reference in references:
+            collection, id_field_name, id_value = _classify_reference(
+                reference, slot.data_relation
+            )
+            references_by_collection[collection].append((id_field_name, id_value))
+
+    document_lookup = {}
+    for collection, id_field_value_pairs in references_by_collection.items():
+        unique_pairs = set(id_field_value_pairs)
+        or_clauses = [
+            {id_field_name: id_value} for id_field_name, id_value in unique_pairs
+        ]
+        fetched_documents, _count = app.data.find(collection, None, {"$or": or_clauses})
+        id_field_names = {id_field_name for id_field_name, _id_value in unique_pairs}
+        for fetched_document in fetched_documents:
+            resolve_media_files(fetched_document, collection)
+            for id_field_name in id_field_names:
+                if id_field_name in fetched_document:
+                    lookup_key = (
+                        collection,
+                        id_field_name,
+                        fetched_document[id_field_name],
+                    )
+                    document_lookup[lookup_key] = fetched_document
+    return document_lookup
 
 
 def resolve_media_files(document, resource):
