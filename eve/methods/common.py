@@ -13,7 +13,7 @@ import base64
 import re
 import time
 from collections import Counter
-from copy import copy
+from copy import copy, deepcopy
 from datetime import datetime, timezone
 from functools import cache, wraps
 
@@ -1112,6 +1112,75 @@ def resolve_embedded_documents(document, resource, embedded_fields):
             if not subdocument or last_field not in subdocument:
                 continue
             subdocument[last_field] = getter(subdocument[last_field])
+
+
+def _classify_reference(reference, data_relation):
+    """
+    Return the ``(collection, id_field_name, id_value)`` key for a reference.
+
+    BASED ON the per-reference classification in
+    generate_query_and_sorting_criteria() -- eve/methods/common.py:1007-1028.
+    """
+    if isinstance(reference, DBRef):
+        return reference.collection, "_id", reference.id
+    collection = data_relation["resource"]
+    id_field_name = data_relation.get("field") or config.DOMAIN[collection]["id_field"]
+    return collection, id_field_name, reference
+
+
+def _resolve_one(
+    reference, data_relation, document_lookup, assigned_document_ids, site_local_cache
+):
+    """
+    Resolve one reference to an embedded document instance (or ``None``).
+
+    Within one embedding site, duplicate references share one object (BASED ON
+    the id2dict reuse in sort_per_resource() -- eve/methods/common.py:979-983).
+    Across sites, each site gets an independent object, reproducing the
+    independent per-site fetch of embedded_document().
+    """
+    lookup_key = _classify_reference(reference, data_relation)
+    if lookup_key in site_local_cache:
+        return site_local_cache[lookup_key]
+    canonical_document = document_lookup.get(lookup_key)
+    if canonical_document is None:
+        return None
+    if id(canonical_document) in assigned_document_ids:
+        document_instance = deepcopy(canonical_document)
+    else:
+        assigned_document_ids.add(id(canonical_document))
+        document_instance = canonical_document
+    site_local_cache[lookup_key] = document_instance
+    return document_instance
+
+
+def _reconstruct(
+    reference_value, data_relation, document_lookup, assigned_document_ids
+):
+    """
+    Rebuild a field's embedded value (scalar or list) from ``document_lookup``.
+
+    BASED ON embedded_document()'s scalar/list shaping
+    (eve/methods/common.py:867-871, 931-935) and sort_per_resource()'s
+    missing-entry drop + input ordering (eve/methods/common.py:967-985).
+    """
+    if isinstance(reference_value, list):
+        site_local_cache = {}
+        resolved_documents = []
+        for reference in reference_value:
+            resolved_document = _resolve_one(
+                reference,
+                data_relation,
+                document_lookup,
+                assigned_document_ids,
+                site_local_cache,
+            )
+            if resolved_document is not None:
+                resolved_documents.append(resolved_document)
+        return resolved_documents
+    return _resolve_one(
+        reference_value, data_relation, document_lookup, assigned_document_ids, {}
+    )
 
 
 def resolve_media_files(document, resource):

@@ -93,7 +93,9 @@ class TestGet(TestBase):
         self.assertPage(response, status)
 
     def test_get_perform_count_on_pagination_disabled(self):
-        self.app.config["DOMAIN"][self.known_resource]["optimize_pagination_for_speed"] = True
+        self.app.config["DOMAIN"][self.known_resource][
+            "optimize_pagination_for_speed"
+        ] = True
 
         r = self.test_client.get("%s?page=2" % self.known_resource_url)
         self.assert200(r.status_code)
@@ -1820,6 +1822,102 @@ class TestGet(TestBase):
         etag = item.get(self.app.config["ETAG"])
         self.assertTrue(etag is not None)
 
+    def test_classify_reference_objectid(self):
+        from eve.methods.common import _classify_reference
+
+        with self.app.test_request_context():
+            object_id = ObjectId()
+            result = _classify_reference(object_id, {"resource": "contacts"})
+        self.assertEqual(result, ("contacts", "_id", object_id))
+
+    def test_classify_reference_dbref(self):
+        from eve.methods.common import _classify_reference
+
+        with self.app.test_request_context():
+            object_id = ObjectId()
+            result = _classify_reference(
+                DBRef("contacts", object_id), {"resource": "x"}
+            )
+        self.assertEqual(result, ("contacts", "_id", object_id))
+
+    def test_classify_reference_custom_id_field(self):
+        from eve.methods.common import _classify_reference
+
+        with self.app.test_request_context():
+            object_id = ObjectId()
+            result = _classify_reference(
+                object_id, {"resource": "contacts", "field": "custom_ref"}
+            )
+        self.assertEqual(result, ("contacts", "custom_ref", object_id))
+
+    def test_reconstruct_scalar_found_and_missing(self):
+        from eve.methods.common import _reconstruct
+
+        with self.app.test_request_context():
+            object_id = ObjectId()
+            document = {"_id": object_id, "name": "a"}
+            document_lookup = {("contacts", "_id", object_id): document}
+            data_relation = {"resource": "contacts"}
+            self.assertIs(
+                _reconstruct(object_id, data_relation, document_lookup, set()), document
+            )
+            self.assertIsNone(
+                _reconstruct(ObjectId(), data_relation, document_lookup, set())
+            )
+
+    def test_reconstruct_list_drops_missing_and_preserves_order(self):
+        from eve.methods.common import _reconstruct
+
+        with self.app.test_request_context():
+            first_id, second_id = ObjectId(), ObjectId()
+            first_document = {"_id": first_id}
+            second_document = {"_id": second_id}
+            document_lookup = {
+                ("contacts", "_id", first_id): first_document,
+                ("contacts", "_id", second_id): second_document,
+            }
+            result = _reconstruct(
+                [first_id, ObjectId(), second_id],
+                {"resource": "contacts"},
+                document_lookup,
+                set(),
+            )
+        self.assertEqual(result, [first_document, second_document])
+
+    def test_reconstruct_list_within_site_duplicate_is_same_object(self):
+        from eve.methods.common import _reconstruct
+
+        with self.app.test_request_context():
+            object_id = ObjectId()
+            document = {"_id": object_id}
+            document_lookup = {("contacts", "_id", object_id): document}
+            result = _reconstruct(
+                [object_id, object_id], {"resource": "contacts"}, document_lookup, set()
+            )
+        self.assertEqual(len(result), 2)
+        self.assertIs(result[0], result[1])
+
+    def test_reconstruct_cross_site_returns_independent_copies(self):
+        from eve.methods.common import _reconstruct
+
+        with self.app.test_request_context():
+            object_id = ObjectId()
+            document = {"_id": object_id, "nested": {"value": 1}}
+            document_lookup = {("contacts", "_id", object_id): document}
+            data_relation = {"resource": "contacts"}
+            assigned_document_ids = set()
+            first = _reconstruct(
+                object_id, data_relation, document_lookup, assigned_document_ids
+            )
+            second = _reconstruct(
+                object_id, data_relation, document_lookup, assigned_document_ids
+            )
+        self.assertIs(first, document)
+        self.assertIsNot(second, first)
+        self.assertEqual(second, first)
+        second["nested"]["value"] = 99
+        self.assertEqual(first["nested"]["value"], 1)
+
 
 class TestGetItem(TestBase):
     def assertItemResponse(self, response, status, resource=None):
@@ -2204,7 +2302,9 @@ class TestGetItem(TestBase):
         document ID (e.g. ``resource/<id>?page=2`` instead of
         ``resource?page=2``).
         """
-        self.app.config["DOMAIN"][self.known_resource]["optimize_pagination_for_speed"] = True
+        self.app.config["DOMAIN"][self.known_resource][
+            "optimize_pagination_for_speed"
+        ] = True
 
         response, status = self.get(self.known_resource, item=self.item_id)
         self.assert200(status)
