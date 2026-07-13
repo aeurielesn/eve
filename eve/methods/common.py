@@ -1232,6 +1232,84 @@ def _bulk_fetch(slots):
     return document_lookup
 
 
+def _resolve_embedded_level(embedded_fields, resource, documents_to_expand):
+    """
+    Resolve one embedding depth-level across all documents in the page.
+
+    BASED ON the field loop of resolve_embedded_documents()
+    -- eve/methods/common.py:1106-1114 -- unrolled so the per-field traversal is
+    collected across every document before any query is issued. Fields at the
+    same depth are mutually independent, so their references share bulk queries.
+    Versioned slots delegate to embedded_document() (eve/methods/common.py:855),
+    unchanged.
+    """
+    versioned_slots = []
+    batchable_slots = []
+    for embedded_field in embedded_fields:
+        data_relation = field_definition(resource, embedded_field)["data_relation"]
+        field_chain = embedded_field.split(".")
+        parent_chain, last_field = field_chain[:-1], field_chain[-1]
+        for document in documents_to_expand:
+            for subdocument in subdocuments(parent_chain, resource, document):
+                if not subdocument or last_field not in subdocument:
+                    continue
+                slot = _Slot(
+                    subdocument,
+                    last_field,
+                    data_relation,
+                    embedded_field,
+                    subdocument[last_field],
+                )
+                if data_relation.get("version") is True:
+                    versioned_slots.append(slot)
+                else:
+                    batchable_slots.append(slot)
+
+    for slot in versioned_slots:
+        slot.subdocument[slot.last_field] = embedded_document(
+            slot.reference_value, slot.data_relation, slot.field_name
+        )
+
+    document_lookup = _bulk_fetch(batchable_slots)
+    assigned_document_ids = set()
+    for slot in batchable_slots:
+        slot.subdocument[slot.last_field] = _reconstruct(
+            slot.reference_value,
+            slot.data_relation,
+            document_lookup,
+            assigned_document_ids,
+        )
+
+
+def batch_resolve_embedded_documents(documents, resource, embedded_fields):
+    """
+    Resolve embedded documents for a whole page using bulk queries.
+
+    Collection-level analog of resolve_embedded_documents()
+    -- eve/methods/common.py:1073-1114 -- reducing the per-item N+1 pattern to
+    one query per target collection per embedding depth level. Soft-deleted
+    documents are excluded, mirroring the early return in
+    build_response_document() -- eve/methods/common.py:662-668.
+    """
+    if not embedded_fields or not documents:
+        return
+
+    resource_definition = config.DOMAIN[resource]
+    soft_delete_enabled = resource_definition["soft_delete"] is True
+    documents_to_expand = [
+        document
+        for document in documents
+        if not (soft_delete_enabled and document.get(config.DELETED) is True)
+    ]
+
+    fields_by_depth = defaultdict(list)
+    for embedded_field in embedded_fields:
+        fields_by_depth[embedded_field.count(".")].append(embedded_field)
+
+    for depth in sorted(fields_by_depth):
+        _resolve_embedded_level(fields_by_depth[depth], resource, documents_to_expand)
+
+
 def resolve_media_files(document, resource):
     """Embed media files into the response document.
 

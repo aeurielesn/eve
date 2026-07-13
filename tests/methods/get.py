@@ -1984,6 +1984,137 @@ class TestGet(TestBase):
             ("contacts", "nonexistent_field", "no-such-value"), document_lookup
         )
 
+    def test_batch_resolve_scalar_embeds_across_documents(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+
+        database = self.connection[MONGO_DBNAME]
+        contact_ids = [
+            database.contacts.insert_one(contact).inserted_id
+            for contact in self.random_contacts(2)
+        ]
+        documents = [{"person": contact_ids[0]}, {"person": contact_ids[1]}]
+        with self.app.test_request_context():
+            batch_resolve_embedded_documents(documents, "invoices", ["person"])
+        self.assertEqual(documents[0]["person"]["_id"], contact_ids[0])
+        self.assertEqual(documents[1]["person"]["_id"], contact_ids[1])
+
+    def test_batch_resolve_has_no_cross_row_aliasing(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+
+        database = self.connection[MONGO_DBNAME]
+        contact_id = database.contacts.insert_one(
+            self.random_contacts(1)[0]
+        ).inserted_id
+        documents = [{"person": contact_id}, {"person": contact_id}]
+        with self.app.test_request_context():
+            batch_resolve_embedded_documents(documents, "invoices", ["person"])
+        self.assertIsNot(documents[0]["person"], documents[1]["person"])
+        self.assertEqual(documents[0]["person"]["_id"], documents[1]["person"]["_id"])
+
+    def test_batch_resolve_scalar_missing_reference_is_none(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+
+        documents = [{"person": ObjectId()}]
+        with self.app.test_request_context():
+            batch_resolve_embedded_documents(documents, "invoices", ["person"])
+        self.assertIsNone(documents[0]["person"])
+
+    def test_batch_resolve_list_drops_missing_reference(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+
+        database = self.connection[MONGO_DBNAME]
+        contact_id = database.contacts.insert_one(
+            self.random_contacts(1)[0]
+        ).inserted_id
+        documents = [{"invoicing_contacts": [contact_id, ObjectId()]}]
+        with self.app.test_request_context():
+            batch_resolve_embedded_documents(
+                documents, "invoices", ["invoicing_contacts"]
+            )
+        self.assertEqual(len(documents[0]["invoicing_contacts"]), 1)
+        self.assertEqual(documents[0]["invoicing_contacts"][0]["_id"], contact_id)
+
+    def test_batch_resolve_dbref_reference(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+
+        database = self.connection[MONGO_DBNAME]
+        contact_id = database.contacts.insert_one(
+            self.random_contacts(1)[0]
+        ).inserted_id
+        documents = [{"persondbref": DBRef("contacts", contact_id)}]
+        with self.app.test_request_context():
+            batch_resolve_embedded_documents(documents, "invoices", ["persondbref"])
+        self.assertEqual(documents[0]["persondbref"]["_id"], contact_id)
+
+    def test_batch_resolve_skips_soft_deleted_documents(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+        from eve.utils import config
+
+        database = self.connection[MONGO_DBNAME]
+        contact_id = database.contacts.insert_one(
+            self.random_contacts(1)[0]
+        ).inserted_id
+        self.domain["invoices"]["soft_delete"] = True
+        self.clearSchemaCache()
+        with self.app.test_request_context():
+            documents = [{"person": contact_id, config.DELETED: True}]
+            batch_resolve_embedded_documents(documents, "invoices", ["person"])
+        self.assertEqual(documents[0]["person"], contact_id)
+
+    def test_batch_resolve_multilevel_across_documents_one_query(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+
+        database = self.connection[MONGO_DBNAME]
+        contact_ids = [
+            database.contacts.insert_one(contact).inserted_id
+            for contact in self.random_contacts(2)
+        ]
+        documents = [
+            {"departments": [{"members": [contact_ids[0]]}]},
+            {"departments": [{"members": [contact_ids[1]]}]},
+        ]
+        with self.app.test_request_context():
+            with patch.object(
+                self.app.data, "find", wraps=self.app.data.find
+            ) as find_spy:
+                batch_resolve_embedded_documents(
+                    documents, "companies", ["departments.members"]
+                )
+            contacts_finds = [
+                call
+                for call in find_spy.call_args_list
+                if call.args and call.args[0] == "contacts"
+            ]
+        self.assertEqual(
+            documents[0]["departments"][0]["members"][0]["_id"], contact_ids[0]
+        )
+        self.assertEqual(
+            documents[1]["departments"][0]["members"][0]["_id"], contact_ids[1]
+        )
+        self.assertEqual(len(contacts_finds), 1)
+
+    def test_batch_resolve_noop_without_embedded_fields(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+
+        documents = [{"person": ObjectId()}]
+        original = documents[0]["person"]
+        with self.app.test_request_context():
+            batch_resolve_embedded_documents(documents, "invoices", [])
+        self.assertEqual(documents[0]["person"], original)
+
+    def test_batch_resolve_skips_documents_missing_the_field(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+
+        database = self.connection[MONGO_DBNAME]
+        contact_id = database.contacts.insert_one(
+            self.random_contacts(1)[0]
+        ).inserted_id
+        documents = [{"person": contact_id}, {"unrelated": "field"}]
+        with self.app.test_request_context():
+            batch_resolve_embedded_documents(documents, "invoices", ["person"])
+        self.assertEqual(documents[0]["person"]["_id"], contact_id)
+        self.assertEqual(documents[1], {"unrelated": "field"})
+
 
 class TestGetItem(TestBase):
     def assertItemResponse(self, response, status, resource=None):
