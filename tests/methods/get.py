@@ -2115,6 +2115,125 @@ class TestGet(TestBase):
         self.assertEqual(documents[0]["person"]["_id"], contact_id)
         self.assertEqual(documents[1], {"unrelated": "field"})
 
+    def _seed_embeddable_invoices(self, count):
+        database = self.connection[MONGO_DBNAME]
+        contact_ids = [
+            database.contacts.insert_one(contact).inserted_id
+            for contact in self.random_contacts(count)
+        ]
+        invoices = self.random_invoices(count)
+        for index, invoice in enumerate(invoices):
+            invoice["person"] = contact_ids[index]
+            invoice["invoicing_contacts"] = [contact_ids[index]]
+        database.invoices.delete_many({})
+        database.invoices.insert_many(invoices)
+        return contact_ids
+
+    def test_get_embedded_collection_batches_same_collection_fields(self):
+        self._seed_embeddable_invoices(3)
+        invoices = self.domain["invoices"]
+        invoices["embedding"] = True
+        invoices["schema"]["person"]["data_relation"]["embeddable"] = True
+        # `resolve_embedded_fields` requires embeddable list fields to nest
+        # their `data_relation` under a `schema` key (mirroring the
+        # `companies.departments.members` fixture below), unlike the flat
+        # `invoicing_contacts` definition in tests/test_settings.py which is
+        # only exercised for data_relation validation, not embedding.
+        invoices["schema"]["invoicing_contacts"] = {
+            "type": "list",
+            "schema": {
+                "type": "objectid",
+                "data_relation": {"resource": "contacts", "embeddable": True},
+            },
+        }
+        self.clearSchemaCache()
+
+        embedded = '{"person": 1, "invoicing_contacts": 1}'
+        with patch.object(self.app.data, "find", wraps=self.app.data.find) as find_spy:
+            response = self.test_client.get(
+                "%s/?embedded=%s" % (invoices["url"], embedded)
+            )
+        self.assert200(response.status_code)
+        content = json.loads(response.get_data())
+        self.assertEqual(len(content["_items"]), 3)
+        for item in content["_items"]:
+            self.assertIn("location", item["person"])
+            self.assertIn("location", item["invoicing_contacts"][0])
+        contacts_finds = [
+            call
+            for call in find_spy.call_args_list
+            if call.args and call.args[0] == "contacts"
+        ]
+        self.assertEqual(len(contacts_finds), 1)
+
+    def test_get_embedded_collection_one_query_per_distinct_collection(self):
+        database = self.connection[MONGO_DBNAME]
+        contact_ids = [
+            database.contacts.insert_one(contact).inserted_id
+            for contact in self.random_contacts(3)
+        ]
+        company_ids = [
+            database.companies.insert_one({"departments": []}).inserted_id
+            for _ in range(3)
+        ]
+        invoices = self.domain["invoices"]
+        invoices["schema"]["company_ref"] = {
+            "type": "objectid",
+            "data_relation": {"resource": "companies", "embeddable": True},
+        }
+        # The Mongo layer projects fields from `datasource.projection`, which
+        # is compiled once at app startup from the original schema. Since
+        # `company_ref` is added to the schema at test time, it must also be
+        # added to the projection or the field is silently dropped by the
+        # underlying find() query before it ever reaches the response.
+        invoices["datasource"]["projection"]["company_ref"] = 1
+        seeded_invoices = self.random_invoices(3)
+        for index, invoice in enumerate(seeded_invoices):
+            invoice["person"] = contact_ids[index]
+            invoice["company_ref"] = company_ids[index]
+        database.invoices.delete_many({})
+        database.invoices.insert_many(seeded_invoices)
+        invoices["embedding"] = True
+        invoices["schema"]["person"]["data_relation"]["embeddable"] = True
+        self.clearSchemaCache()
+
+        embedded = '{"person": 1, "company_ref": 1}'
+        with patch.object(self.app.data, "find", wraps=self.app.data.find) as find_spy:
+            response = self.test_client.get(
+                "%s/?embedded=%s" % (invoices["url"], embedded)
+            )
+        self.assert200(response.status_code)
+        embed_finds = [
+            call.args[0]
+            for call in find_spy.call_args_list
+            if call.args and call.args[0] in ("contacts", "companies")
+        ]
+        self.assertEqual(len(embed_finds), 2)
+        self.assertEqual(sorted(set(embed_finds)), ["companies", "contacts"])
+
+    def test_get_embedded_collection_matches_item_endpoint(self):
+        contact_ids = self._seed_embeddable_invoices(1)
+        invoice_id = self.connection[MONGO_DBNAME].invoices.find_one(
+            {"person": contact_ids[0]}
+        )["_id"]
+        invoices = self.domain["invoices"]
+        invoices["embedding"] = True
+        invoices["schema"]["person"]["data_relation"]["embeddable"] = True
+        self.clearSchemaCache()
+
+        embedded = '{"person": 1}'
+        collection_response = self.test_client.get(
+            "%s/?embedded=%s" % (invoices["url"], embedded)
+        )
+        item_response = self.test_client.get(
+            "%s/%s?embedded=%s" % (invoices["url"], invoice_id, embedded)
+        )
+        collection_person = json.loads(collection_response.get_data())["_items"][0][
+            "person"
+        ]
+        item_person = json.loads(item_response.get_data())["person"]
+        self.assertEqual(collection_person, item_person)
+
 
 class TestGetItem(TestBase):
     def assertItemResponse(self, response, status, resource=None):

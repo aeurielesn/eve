@@ -1082,6 +1082,28 @@ class TestVersionedDataRelation(TestNormalVersioning):
         self.assert200(status)
         self.assertTrue("ref" in response["person"])
 
+    def test_embedded_resource_collection(self):
+        """Collection GET resolves a versioned data-relation embed."""
+        data_relation = self.domain["invoices"]["schema"]["person"]["data_relation"]
+        value_field = data_relation["field"]
+
+        data = {"person": {value_field: self.item_id, self.version_field: 1}}
+        response, status = self.post("/invoices/", data=data)
+        self.assert201(status)
+        invoice_id = response[value_field]
+
+        # Narrow to the invoice just created: the fixture data seeded by
+        # bulk_insert() (tests/__init__.py) includes an invoice without a
+        # "person" field, so an unfiltered collection GET could put it ahead
+        # of ours at `_items[0]` depending on default sort order.
+        query = '?where={"%s": "%s"}&embedded={"person": 1}' % (
+            value_field,
+            invoice_id,
+        )
+        response, status = self.get(self.domain["invoices"]["url"], query=query)
+        self.assert200(status)
+        self.assertTrue("ref" in response["_items"][0]["person"])
+
     def test_softdelete_embedded(self):
         """If a versioned embedded document is soft deleted, a previous
         version should still resolve correctly.
