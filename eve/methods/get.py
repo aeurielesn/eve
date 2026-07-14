@@ -23,12 +23,24 @@ from werkzeug.datastructures import MultiDict
 
 from eve.auth import requires_auth
 from eve.utils import config, home_link, parse_request, querydef
-from eve.versioning import (diff_document, get_old_document,
-                            synthesize_versioned_document, versioned_id_field)
+from eve.versioning import (
+    diff_document,
+    get_old_document,
+    synthesize_versioned_document,
+    versioned_id_field,
+)
 
-from .common import (build_response_document, document_link, epoch,
-                     last_updated, pre_event, ratelimit,
-                     resolve_embedded_fields, resource_link)
+from .common import (
+    batch_resolve_embedded_documents,
+    build_response_document,
+    document_link,
+    epoch,
+    last_updated,
+    pre_event,
+    ratelimit,
+    resolve_embedded_fields,
+    resource_link,
+)
 
 
 @ratelimit()
@@ -255,17 +267,27 @@ def _perform_find(resource, lookup):
     req.if_modified_since = None
 
     cursor, count = app.data.find(
-        resource, req, lookup, perform_count=not config.DOMAIN[resource]["optimize_pagination_for_speed"]
+        resource,
+        req,
+        lookup,
+        perform_count=not config.DOMAIN[resource]["optimize_pagination_for_speed"],
     )
     # If soft delete is enabled, data.find will not include items marked
     # deleted unless req.show_deleted is True
     for document in cursor:
-        build_response_document(document, resource, embedded_fields)
+        # Embedded fields are deferred and resolved in bulk after the loop by
+        # batch_resolve_embedded_documents(), avoiding a per-item N+1 query
+        # pattern. Passing [] skips only embedding; all other per-item
+        # preparation is unchanged.
+        build_response_document(document, resource, [])
         documents.append(document)
 
         # build last update for entire response
         if document[config.LAST_UPDATED] > last_update:
             last_update = document[config.LAST_UPDATED]
+
+    # resolve all embedded documents for the page with bulk queries
+    batch_resolve_embedded_documents(documents, resource, embedded_fields)
 
     status = 200
     headers = []

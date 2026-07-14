@@ -2,6 +2,7 @@ import base64
 import time
 from datetime import datetime, timedelta
 from io import BytesIO
+from unittest.mock import patch
 
 import simplejson as json
 from bson import ObjectId
@@ -93,7 +94,9 @@ class TestGet(TestBase):
         self.assertPage(response, status)
 
     def test_get_perform_count_on_pagination_disabled(self):
-        self.app.config["DOMAIN"][self.known_resource]["optimize_pagination_for_speed"] = True
+        self.app.config["DOMAIN"][self.known_resource][
+            "optimize_pagination_for_speed"
+        ] = True
 
         r = self.test_client.get("%s?page=2" % self.known_resource_url)
         self.assert200(r.status_code)
@@ -1820,6 +1823,417 @@ class TestGet(TestBase):
         etag = item.get(self.app.config["ETAG"])
         self.assertTrue(etag is not None)
 
+    def test_classify_reference_objectid(self):
+        from eve.methods.common import _classify_reference
+
+        with self.app.test_request_context():
+            object_id = ObjectId()
+            result = _classify_reference(object_id, {"resource": "contacts"})
+        self.assertEqual(result, ("contacts", "_id", object_id))
+
+    def test_classify_reference_dbref(self):
+        from eve.methods.common import _classify_reference
+
+        with self.app.test_request_context():
+            object_id = ObjectId()
+            result = _classify_reference(
+                DBRef("contacts", object_id), {"resource": "x"}
+            )
+        self.assertEqual(result, ("contacts", "_id", object_id))
+
+    def test_classify_reference_custom_id_field(self):
+        from eve.methods.common import _classify_reference
+
+        with self.app.test_request_context():
+            object_id = ObjectId()
+            result = _classify_reference(
+                object_id, {"resource": "contacts", "field": "custom_ref"}
+            )
+        self.assertEqual(result, ("contacts", "custom_ref", object_id))
+
+    def test_reconstruct_scalar_found_and_missing(self):
+        from eve.methods.common import _reconstruct
+
+        with self.app.test_request_context():
+            object_id = ObjectId()
+            document = {"_id": object_id, "name": "a"}
+            document_lookup = {("contacts", "_id", object_id): document}
+            data_relation = {"resource": "contacts"}
+            self.assertIs(
+                _reconstruct(object_id, data_relation, document_lookup, set()), document
+            )
+            self.assertIsNone(
+                _reconstruct(ObjectId(), data_relation, document_lookup, set())
+            )
+
+    def test_reconstruct_list_drops_missing_and_preserves_order(self):
+        from eve.methods.common import _reconstruct
+
+        with self.app.test_request_context():
+            first_id, second_id = ObjectId(), ObjectId()
+            first_document = {"_id": first_id}
+            second_document = {"_id": second_id}
+            document_lookup = {
+                ("contacts", "_id", first_id): first_document,
+                ("contacts", "_id", second_id): second_document,
+            }
+            result = _reconstruct(
+                [first_id, ObjectId(), second_id],
+                {"resource": "contacts"},
+                document_lookup,
+                set(),
+            )
+        self.assertEqual(result, [first_document, second_document])
+
+    def test_reconstruct_list_within_site_duplicate_is_same_object(self):
+        from eve.methods.common import _reconstruct
+
+        with self.app.test_request_context():
+            object_id = ObjectId()
+            document = {"_id": object_id}
+            document_lookup = {("contacts", "_id", object_id): document}
+            result = _reconstruct(
+                [object_id, object_id], {"resource": "contacts"}, document_lookup, set()
+            )
+        self.assertEqual(len(result), 2)
+        self.assertIs(result[0], result[1])
+
+    def test_reconstruct_cross_site_returns_independent_copies(self):
+        from eve.methods.common import _reconstruct
+
+        with self.app.test_request_context():
+            object_id = ObjectId()
+            document = {"_id": object_id, "nested": {"value": 1}}
+            document_lookup = {("contacts", "_id", object_id): document}
+            data_relation = {"resource": "contacts"}
+            assigned_document_ids = set()
+            first = _reconstruct(
+                object_id, data_relation, document_lookup, assigned_document_ids
+            )
+            second = _reconstruct(
+                object_id, data_relation, document_lookup, assigned_document_ids
+            )
+        self.assertIs(first, document)
+        self.assertIsNot(second, first)
+        self.assertEqual(second, first)
+        second["nested"]["value"] = 99
+        self.assertEqual(first["nested"]["value"], 1)
+
+    def test_bulk_fetch_issues_one_query_per_collection(self):
+        from eve.methods.common import _Slot, _bulk_fetch
+
+        database = self.connection[MONGO_DBNAME]
+        contact_ids = [
+            database.contacts.insert_one(contact).inserted_id
+            for contact in self.random_contacts(3)
+        ]
+        data_relation = {"resource": "contacts"}
+        slots = [
+            _Slot({}, "person", data_relation, "person", contact_ids[0]),
+            _Slot({}, "person", data_relation, "person", contact_ids[1]),
+            _Slot(
+                {},
+                "invoicing_contacts",
+                data_relation,
+                "invoicing_contacts",
+                [contact_ids[1], contact_ids[2]],
+            ),
+        ]
+        with self.app.test_request_context():
+            with patch.object(
+                self.app.data, "find", wraps=self.app.data.find
+            ) as find_spy:
+                document_lookup = _bulk_fetch(slots)
+            contacts_finds = [
+                call
+                for call in find_spy.call_args_list
+                if call.args and call.args[0] == "contacts"
+            ]
+        self.assertEqual(len(contacts_finds), 1)
+        for contact_id in contact_ids:
+            self.assertIn(("contacts", "_id", contact_id), document_lookup)
+        self.assertEqual(
+            document_lookup[("contacts", "_id", contact_ids[0])]["_id"],
+            contact_ids[0],
+        )
+
+    def test_bulk_fetch_indexes_only_present_id_fields(self):
+        from eve.methods.common import _Slot, _bulk_fetch
+
+        database = self.connection[MONGO_DBNAME]
+        contact_id = database.contacts.insert_one(
+            self.random_contacts(1)[0]
+        ).inserted_id
+        slots = [
+            _Slot({}, "person", {"resource": "contacts"}, "person", contact_id),
+            _Slot(
+                {},
+                "other",
+                {"resource": "contacts", "field": "nonexistent_field"},
+                "other",
+                "no-such-value",
+            ),
+        ]
+        with self.app.test_request_context():
+            document_lookup = _bulk_fetch(slots)
+        # The fetched contact has _id but not "nonexistent_field", so it is
+        # indexed only under its _id key -- exercises the
+        # `id_field_name in fetched_document` False branch.
+        self.assertIn(("contacts", "_id", contact_id), document_lookup)
+        self.assertNotIn(
+            ("contacts", "nonexistent_field", "no-such-value"), document_lookup
+        )
+
+    def test_batch_resolve_scalar_embeds_across_documents(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+
+        database = self.connection[MONGO_DBNAME]
+        contact_ids = [
+            database.contacts.insert_one(contact).inserted_id
+            for contact in self.random_contacts(2)
+        ]
+        documents = [{"person": contact_ids[0]}, {"person": contact_ids[1]}]
+        with self.app.test_request_context():
+            batch_resolve_embedded_documents(documents, "invoices", ["person"])
+        self.assertEqual(documents[0]["person"]["_id"], contact_ids[0])
+        self.assertEqual(documents[1]["person"]["_id"], contact_ids[1])
+
+    def test_batch_resolve_has_no_cross_row_aliasing(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+
+        database = self.connection[MONGO_DBNAME]
+        contact_id = database.contacts.insert_one(
+            self.random_contacts(1)[0]
+        ).inserted_id
+        documents = [{"person": contact_id}, {"person": contact_id}]
+        with self.app.test_request_context():
+            batch_resolve_embedded_documents(documents, "invoices", ["person"])
+        self.assertIsNot(documents[0]["person"], documents[1]["person"])
+        self.assertEqual(documents[0]["person"]["_id"], documents[1]["person"]["_id"])
+
+    def test_batch_resolve_scalar_missing_reference_is_none(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+
+        documents = [{"person": ObjectId()}]
+        with self.app.test_request_context():
+            batch_resolve_embedded_documents(documents, "invoices", ["person"])
+        self.assertIsNone(documents[0]["person"])
+
+    def test_batch_resolve_list_drops_missing_reference(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+
+        database = self.connection[MONGO_DBNAME]
+        contact_id = database.contacts.insert_one(
+            self.random_contacts(1)[0]
+        ).inserted_id
+        documents = [{"invoicing_contacts": [contact_id, ObjectId()]}]
+        with self.app.test_request_context():
+            batch_resolve_embedded_documents(
+                documents, "invoices", ["invoicing_contacts"]
+            )
+        self.assertEqual(len(documents[0]["invoicing_contacts"]), 1)
+        self.assertEqual(documents[0]["invoicing_contacts"][0]["_id"], contact_id)
+
+    def test_batch_resolve_dbref_reference(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+
+        database = self.connection[MONGO_DBNAME]
+        contact_id = database.contacts.insert_one(
+            self.random_contacts(1)[0]
+        ).inserted_id
+        documents = [{"persondbref": DBRef("contacts", contact_id)}]
+        with self.app.test_request_context():
+            batch_resolve_embedded_documents(documents, "invoices", ["persondbref"])
+        self.assertEqual(documents[0]["persondbref"]["_id"], contact_id)
+
+    def test_batch_resolve_skips_soft_deleted_documents(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+        from eve.utils import config
+
+        database = self.connection[MONGO_DBNAME]
+        contact_id = database.contacts.insert_one(
+            self.random_contacts(1)[0]
+        ).inserted_id
+        self.domain["invoices"]["soft_delete"] = True
+        self.clearSchemaCache()
+        with self.app.test_request_context():
+            documents = [{"person": contact_id, config.DELETED: True}]
+            batch_resolve_embedded_documents(documents, "invoices", ["person"])
+        self.assertEqual(documents[0]["person"], contact_id)
+
+    def test_batch_resolve_multilevel_across_documents_one_query(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+
+        database = self.connection[MONGO_DBNAME]
+        contact_ids = [
+            database.contacts.insert_one(contact).inserted_id
+            for contact in self.random_contacts(2)
+        ]
+        documents = [
+            {"departments": [{"members": [contact_ids[0]]}]},
+            {"departments": [{"members": [contact_ids[1]]}]},
+        ]
+        with self.app.test_request_context():
+            with patch.object(
+                self.app.data, "find", wraps=self.app.data.find
+            ) as find_spy:
+                batch_resolve_embedded_documents(
+                    documents, "companies", ["departments.members"]
+                )
+            contacts_finds = [
+                call
+                for call in find_spy.call_args_list
+                if call.args and call.args[0] == "contacts"
+            ]
+        self.assertEqual(
+            documents[0]["departments"][0]["members"][0]["_id"], contact_ids[0]
+        )
+        self.assertEqual(
+            documents[1]["departments"][0]["members"][0]["_id"], contact_ids[1]
+        )
+        self.assertEqual(len(contacts_finds), 1)
+
+    def test_batch_resolve_noop_without_embedded_fields(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+
+        documents = [{"person": ObjectId()}]
+        original = documents[0]["person"]
+        with self.app.test_request_context():
+            batch_resolve_embedded_documents(documents, "invoices", [])
+        self.assertEqual(documents[0]["person"], original)
+
+    def test_batch_resolve_skips_documents_missing_the_field(self):
+        from eve.methods.common import batch_resolve_embedded_documents
+
+        database = self.connection[MONGO_DBNAME]
+        contact_id = database.contacts.insert_one(
+            self.random_contacts(1)[0]
+        ).inserted_id
+        documents = [{"person": contact_id}, {"unrelated": "field"}]
+        with self.app.test_request_context():
+            batch_resolve_embedded_documents(documents, "invoices", ["person"])
+        self.assertEqual(documents[0]["person"]["_id"], contact_id)
+        self.assertEqual(documents[1], {"unrelated": "field"})
+
+    def _seed_embeddable_invoices(self, count):
+        database = self.connection[MONGO_DBNAME]
+        contact_ids = [
+            database.contacts.insert_one(contact).inserted_id
+            for contact in self.random_contacts(count)
+        ]
+        invoices = self.random_invoices(count)
+        for index, invoice in enumerate(invoices):
+            invoice["person"] = contact_ids[index]
+            invoice["invoicing_contacts"] = [contact_ids[index]]
+        database.invoices.delete_many({})
+        database.invoices.insert_many(invoices)
+        return contact_ids
+
+    def test_get_embedded_collection_batches_same_collection_fields(self):
+        self._seed_embeddable_invoices(3)
+        invoices = self.domain["invoices"]
+        invoices["embedding"] = True
+        invoices["schema"]["person"]["data_relation"]["embeddable"] = True
+        # `resolve_embedded_fields` requires embeddable list fields to nest
+        # their `data_relation` under a `schema` key (mirroring the
+        # `companies.departments.members` fixture below), unlike the flat
+        # `invoicing_contacts` definition in tests/test_settings.py which is
+        # only exercised for data_relation validation, not embedding.
+        invoices["schema"]["invoicing_contacts"] = {
+            "type": "list",
+            "schema": {
+                "type": "objectid",
+                "data_relation": {"resource": "contacts", "embeddable": True},
+            },
+        }
+        self.clearSchemaCache()
+
+        embedded = '{"person": 1, "invoicing_contacts": 1}'
+        with patch.object(self.app.data, "find", wraps=self.app.data.find) as find_spy:
+            response = self.test_client.get(
+                "%s/?embedded=%s" % (invoices["url"], embedded)
+            )
+        self.assert200(response.status_code)
+        content = json.loads(response.get_data())
+        self.assertEqual(len(content["_items"]), 3)
+        for item in content["_items"]:
+            self.assertIn("location", item["person"])
+            self.assertIn("location", item["invoicing_contacts"][0])
+        contacts_finds = [
+            call
+            for call in find_spy.call_args_list
+            if call.args and call.args[0] == "contacts"
+        ]
+        self.assertEqual(len(contacts_finds), 1)
+
+    def test_get_embedded_collection_one_query_per_distinct_collection(self):
+        database = self.connection[MONGO_DBNAME]
+        contact_ids = [
+            database.contacts.insert_one(contact).inserted_id
+            for contact in self.random_contacts(3)
+        ]
+        company_ids = [
+            database.companies.insert_one({"departments": []}).inserted_id
+            for _ in range(3)
+        ]
+        invoices = self.domain["invoices"]
+        invoices["schema"]["company_ref"] = {
+            "type": "objectid",
+            "data_relation": {"resource": "companies", "embeddable": True},
+        }
+        # The Mongo layer projects fields from `datasource.projection`, which
+        # is compiled once at app startup from the original schema. Since
+        # `company_ref` is added to the schema at test time, it must also be
+        # added to the projection or the field is silently dropped by the
+        # underlying find() query before it ever reaches the response.
+        invoices["datasource"]["projection"]["company_ref"] = 1
+        seeded_invoices = self.random_invoices(3)
+        for index, invoice in enumerate(seeded_invoices):
+            invoice["person"] = contact_ids[index]
+            invoice["company_ref"] = company_ids[index]
+        database.invoices.delete_many({})
+        database.invoices.insert_many(seeded_invoices)
+        invoices["embedding"] = True
+        invoices["schema"]["person"]["data_relation"]["embeddable"] = True
+        self.clearSchemaCache()
+
+        embedded = '{"person": 1, "company_ref": 1}'
+        with patch.object(self.app.data, "find", wraps=self.app.data.find) as find_spy:
+            response = self.test_client.get(
+                "%s/?embedded=%s" % (invoices["url"], embedded)
+            )
+        self.assert200(response.status_code)
+        embed_finds = [
+            call.args[0]
+            for call in find_spy.call_args_list
+            if call.args and call.args[0] in ("contacts", "companies")
+        ]
+        self.assertEqual(len(embed_finds), 2)
+        self.assertEqual(sorted(set(embed_finds)), ["companies", "contacts"])
+
+    def test_get_embedded_collection_matches_item_endpoint(self):
+        contact_ids = self._seed_embeddable_invoices(1)
+        invoice_id = self.connection[MONGO_DBNAME].invoices.find_one(
+            {"person": contact_ids[0]}
+        )["_id"]
+        invoices = self.domain["invoices"]
+        invoices["embedding"] = True
+        invoices["schema"]["person"]["data_relation"]["embeddable"] = True
+        self.clearSchemaCache()
+
+        embedded = '{"person": 1}'
+        collection_response = self.test_client.get(
+            "%s/?embedded=%s" % (invoices["url"], embedded)
+        )
+        item_response = self.test_client.get(
+            "%s/%s?embedded=%s" % (invoices["url"], invoice_id, embedded)
+        )
+        collection_person = json.loads(collection_response.get_data())["_items"][0][
+            "person"
+        ]
+        item_person = json.loads(item_response.get_data())["person"]
+        self.assertEqual(collection_person, item_person)
+
 
 class TestGetItem(TestBase):
     def assertItemResponse(self, response, status, resource=None):
@@ -2204,7 +2618,9 @@ class TestGetItem(TestBase):
         document ID (e.g. ``resource/<id>?page=2`` instead of
         ``resource?page=2``).
         """
-        self.app.config["DOMAIN"][self.known_resource]["optimize_pagination_for_speed"] = True
+        self.app.config["DOMAIN"][self.known_resource][
+            "optimize_pagination_for_speed"
+        ] = True
 
         response, status = self.get(self.known_resource, item=self.item_id)
         self.assert200(status)

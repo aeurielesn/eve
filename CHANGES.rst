@@ -6,7 +6,9 @@ Here you can see the full list of changes between each Eve release.
 In Development
 --------------
 
-- *hic sunt leones*
+- Improved: collection ``GET`` now resolves embedded data relations in bulk,
+  reducing the per-item N+1 query pattern to one query per target collection
+  per embedding depth level. Behavior is unchanged.
 
 Version v2.3.1
 --------------

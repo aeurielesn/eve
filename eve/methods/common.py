@@ -12,8 +12,8 @@
 import base64
 import re
 import time
-from collections import Counter
-from copy import copy
+from collections import Counter, defaultdict, namedtuple
+from copy import copy, deepcopy
 from datetime import datetime, timezone
 from functools import cache, wraps
 
@@ -1112,6 +1112,202 @@ def resolve_embedded_documents(document, resource, embedded_fields):
             if not subdocument or last_field not in subdocument:
                 continue
             subdocument[last_field] = getter(subdocument[last_field])
+
+
+def _classify_reference(reference, data_relation):
+    """
+    Return the ``(collection, id_field_name, id_value)`` key for a reference.
+
+    BASED ON the per-reference classification in
+    generate_query_and_sorting_criteria() -- eve/methods/common.py:1007-1028.
+    """
+    if isinstance(reference, DBRef):
+        return reference.collection, "_id", reference.id
+    collection = data_relation["resource"]
+    id_field_name = data_relation.get("field") or config.DOMAIN[collection]["id_field"]
+    return collection, id_field_name, reference
+
+
+def _resolve_one(
+    reference, data_relation, document_lookup, assigned_document_ids, site_local_cache
+):
+    """
+    Resolve one reference to an embedded document instance (or ``None``).
+
+    Within one embedding site, duplicate references share one object (BASED ON
+    the id2dict reuse in sort_per_resource() -- eve/methods/common.py:979-983).
+    Across sites, each site gets an independent object, reproducing the
+    independent per-site fetch of embedded_document().
+    """
+    lookup_key = _classify_reference(reference, data_relation)
+    if lookup_key in site_local_cache:
+        return site_local_cache[lookup_key]
+    canonical_document = document_lookup.get(lookup_key)
+    if canonical_document is None:
+        return None
+    if id(canonical_document) in assigned_document_ids:
+        document_instance = deepcopy(canonical_document)
+    else:
+        assigned_document_ids.add(id(canonical_document))
+        document_instance = canonical_document
+    site_local_cache[lookup_key] = document_instance
+    return document_instance
+
+
+def _reconstruct(
+    reference_value, data_relation, document_lookup, assigned_document_ids
+):
+    """
+    Rebuild a field's embedded value (scalar or list) from ``document_lookup``.
+
+    BASED ON embedded_document()'s scalar/list shaping
+    (eve/methods/common.py:867-871, 931-935) and sort_per_resource()'s
+    missing-entry drop + input ordering (eve/methods/common.py:967-985).
+    """
+    if isinstance(reference_value, list):
+        site_local_cache = {}
+        resolved_documents = []
+        for reference in reference_value:
+            resolved_document = _resolve_one(
+                reference,
+                data_relation,
+                document_lookup,
+                assigned_document_ids,
+                site_local_cache,
+            )
+            if resolved_document is not None:
+                resolved_documents.append(resolved_document)
+        return resolved_documents
+    return _resolve_one(
+        reference_value, data_relation, document_lookup, assigned_document_ids, {}
+    )
+
+
+_Slot = namedtuple(
+    "_Slot",
+    ["subdocument", "last_field", "data_relation", "field_name", "reference_value"],
+)
+
+
+def _bulk_fetch(slots):
+    """
+    Fetch every referenced document with one query per target collection.
+
+    BASED ON the non-versioned branch of embedded_document()
+    -- eve/methods/common.py:901-920 -- but issuing ONE query per collection for
+    references gathered across the whole page instead of one query per document.
+    Returns a lookup keyed ``(collection, id_field_name, id_value) -> document``.
+    """
+    references_by_collection = defaultdict(list)
+    for slot in slots:
+        references = (
+            slot.reference_value
+            if isinstance(slot.reference_value, list)
+            else [slot.reference_value]
+        )
+        for reference in references:
+            collection, id_field_name, id_value = _classify_reference(
+                reference, slot.data_relation
+            )
+            references_by_collection[collection].append((id_field_name, id_value))
+
+    document_lookup = {}
+    for collection, id_field_value_pairs in references_by_collection.items():
+        unique_pairs = set(id_field_value_pairs)
+        or_clauses = [
+            {id_field_name: id_value} for id_field_name, id_value in unique_pairs
+        ]
+        fetched_documents, _count = app.data.find(collection, None, {"$or": or_clauses})
+        id_field_names = {id_field_name for id_field_name, _id_value in unique_pairs}
+        for fetched_document in fetched_documents:
+            resolve_media_files(fetched_document, collection)
+            for id_field_name in id_field_names:
+                if id_field_name in fetched_document:
+                    lookup_key = (
+                        collection,
+                        id_field_name,
+                        fetched_document[id_field_name],
+                    )
+                    document_lookup[lookup_key] = fetched_document
+    return document_lookup
+
+
+def _resolve_embedded_level(embedded_fields, resource, documents_to_expand):
+    """
+    Resolve one embedding depth-level across all documents in the page.
+
+    BASED ON the field loop of resolve_embedded_documents()
+    -- eve/methods/common.py:1106-1114 -- unrolled so the per-field traversal is
+    collected across every document before any query is issued. Fields at the
+    same depth are mutually independent, so their references share bulk queries.
+    Versioned slots delegate to embedded_document() (eve/methods/common.py:855),
+    unchanged.
+    """
+    versioned_slots = []
+    batchable_slots = []
+    for embedded_field in embedded_fields:
+        data_relation = field_definition(resource, embedded_field)["data_relation"]
+        field_chain = embedded_field.split(".")
+        parent_chain, last_field = field_chain[:-1], field_chain[-1]
+        for document in documents_to_expand:
+            for subdocument in subdocuments(parent_chain, resource, document):
+                if not subdocument or last_field not in subdocument:
+                    continue
+                slot = _Slot(
+                    subdocument,
+                    last_field,
+                    data_relation,
+                    embedded_field,
+                    subdocument[last_field],
+                )
+                if data_relation.get("version") is True:
+                    versioned_slots.append(slot)
+                else:
+                    batchable_slots.append(slot)
+
+    for slot in versioned_slots:
+        slot.subdocument[slot.last_field] = embedded_document(
+            slot.reference_value, slot.data_relation, slot.field_name
+        )
+
+    document_lookup = _bulk_fetch(batchable_slots)
+    assigned_document_ids = set()
+    for slot in batchable_slots:
+        slot.subdocument[slot.last_field] = _reconstruct(
+            slot.reference_value,
+            slot.data_relation,
+            document_lookup,
+            assigned_document_ids,
+        )
+
+
+def batch_resolve_embedded_documents(documents, resource, embedded_fields):
+    """
+    Resolve embedded documents for a whole page using bulk queries.
+
+    Collection-level analog of resolve_embedded_documents()
+    -- eve/methods/common.py:1073-1114 -- reducing the per-item N+1 pattern to
+    one query per target collection per embedding depth level. Soft-deleted
+    documents are excluded, mirroring the early return in
+    build_response_document() -- eve/methods/common.py:662-668.
+    """
+    if not embedded_fields or not documents:
+        return
+
+    resource_definition = config.DOMAIN[resource]
+    soft_delete_enabled = resource_definition["soft_delete"] is True
+    documents_to_expand = [
+        document
+        for document in documents
+        if not (soft_delete_enabled and document.get(config.DELETED) is True)
+    ]
+
+    fields_by_depth = defaultdict(list)
+    for embedded_field in embedded_fields:
+        fields_by_depth[embedded_field.count(".")].append(embedded_field)
+
+    for depth in sorted(fields_by_depth):
+        _resolve_embedded_level(fields_by_depth[depth], resource, documents_to_expand)
 
 
 def resolve_media_files(document, resource):

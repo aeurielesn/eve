@@ -1052,6 +1052,11 @@ argument would just return the user ``ObjectId``. Embedded resource
 serialization is available at both resource and item
 (``/emails/<id>/?embedded={"author":1}``) endpoints.
 
+On a resource (collection) endpoint, Eve resolves embedded data relations in
+bulk — one query per target collection per embedding depth level — rather
+than one query per returned item. This is transparent: the response is
+identical to per-item resolution.
+
 Embedding can be enabled or disabled both at global level (by setting
 ``EMBEDDING`` to either ``True`` or ``False``) and at resource level (by
 toggling the ``embedding`` value). Furthermore, only fields with the
